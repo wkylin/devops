@@ -1,0 +1,15 @@
+# Local TLS material
+/gateway/certs/*.key
+/gateway/certs/*.crt
+
+# Runtime secrets
+/secrets/sonar_db_password.txt
+
+# macOS
+.DS_Store
+/gateway
+/gitlab
+/jenkins_home
+/postgresql
+/secrets
+/sonarqube

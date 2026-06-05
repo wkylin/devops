@@ -1,0 +1,124 @@
+networks:
+  devops_net:
+    driver: bridge
+
+secrets:
+  sonar_db_password:
+    file: ./secrets/sonar_db_password.txt
+
+services:
+  # 0. Nginx Gateway (统一 HTTPS 入口)
+  gateway:
+    image: nginx:1.27.5-alpine
+    container_name: devops-gateway
+    restart: always
+    depends_on:
+      - gitlab
+      - sonarqube
+      - jenkins
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - './gateway/nginx.conf:/etc/nginx/nginx.conf:ro'
+      - './gateway/certs:/etc/nginx/certs:ro'
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - devops_net
+
+  # 1. GitLab CE (最新稳定版)
+  gitlab:
+    image: 'gitlab/gitlab-ce:17.11.2-ce.0'
+    container_name: gitlab
+    restart: always
+    hostname: 'gitlab.devops.local'
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'https://gitlab.devops.local'
+        gitlab_rails['gitlab_shell_ssh_port'] = 2222
+        nginx['listen_port'] = 8099
+        nginx['listen_https'] = false
+        puma['port'] = 8080
+    ports:
+      - '2222:22'
+    volumes:
+      - './gitlab/config:/etc/gitlab'
+      - './gitlab/logs:/var/log/gitlab'
+      - './gitlab/data:/var/opt/gitlab'
+    networks:
+      - devops_net
+
+  # 2. PostgreSQL (SonarQube 2026 推荐使用 pg15+)
+  sonarqube-db:
+    image: postgres:15.8-alpine3.20
+    container_name: sonarqube-db
+    restart: always
+    environment:
+      POSTGRES_USER: sonar
+      POSTGRES_PASSWORD_FILE: /run/secrets/sonar_db_password
+      POSTGRES_DB: sonar
+    volumes:
+      - './postgresql:/var/lib/postgresql/data'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U sonar -d sonar']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    secrets:
+      - sonar_db_password
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - devops_net
+
+  # 3. SonarQube Community Build (最新 2026 架构版本，原生完美支持 M1 ARM64)
+  sonarqube:
+    image: sonarqube:10.6.0-community
+    container_name: sonarqube
+    restart: always
+    depends_on:
+      sonarqube-db:
+        condition: service_healthy
+    entrypoint: ['/bin/bash', '-ec']
+    command:
+      - 'export SONAR_JDBC_PASSWORD="$$(cat /run/secrets/sonar_db_password)" && exec /opt/sonarqube/docker/entrypoint.sh'
+    environment:
+      - SONAR_JDBC_USERNAME=sonar
+      - SONAR_JDBC_URL=jdbc:postgresql://sonarqube-db:5432/sonar
+    volumes:
+      - './sonarqube/data:/opt/sonarqube/data'
+      - './sonarqube/extensions:/opt/sonarqube/extensions'
+      - './sonarqube/logs:/opt/sonarqube/logs'
+    secrets:
+      - sonar_db_password
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - devops_net
+
+  # 4. Jenkins LTS (最新 LTS 长期支持版，基于 JDK17/21)
+  jenkins:
+    image: jenkins/jenkins:2.504.3-lts-jdk21
+    container_name: jenkins
+    restart: always
+    user: root
+    ports:
+      - '50000:50000'
+    volumes:
+      - './jenkins_home:/var/jenkins_home'
+      - '/var/run/docker.sock:/var/run/docker.sock' # 用于在 Jenkins 内部调用宿主机的 Docker 进行构建
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - devops_net
