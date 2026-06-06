@@ -3,11 +3,27 @@
 /gateway/certs/*.crt
 
 # Runtime secrets
-/secrets/sonar_db_password.txt
+/secrets/
+
+# Environment variables
+.env
+
+# Runtime data directories
+/gitlab/
+/jenkins_home/
+/postgresql/
+/sonarqube/
+
+# Backups
+/backups/
 
 # macOS
 .DS_Store
-/gitlab
-/jenkins_home
-/postgresql
-/sonarqube
+
+# Editor / IDE
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.tmp

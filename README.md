@@ -1,162 +1,274 @@
 # DevOps Compose (HTTPS + TLS + Production Hardening)
 
-本项目通过 Docker Compose 启动四个核心服务，并新增统一 HTTPS 网关。
+One-command DevOps platform: GitLab CE + SonarQube + Jenkins LTS + Nginx Gateway, managed via Docker Compose.
 
-当前版本包含以下生产向强化：
+## Architecture
 
-- 镜像固定版本（避免 latest 漂移）
-- 数据库密码使用 Docker secrets（不再明文写在 Compose）
-- 最小权限收敛（网关只保留必要能力，Jenkins 取消 privileged）
-- PostgreSQL 健康检查 + SonarQube 等待数据库健康
-
-- GitLab CE
-- SonarQube Community
-- PostgreSQL (SonarQube 数据库)
-- Jenkins LTS
-- Nginx Gateway (80/443 统一入口)
-
-## 1. 目录说明
-
-- `docker-compose.yml`: 主编排文件
-- `gateway/nginx.conf`: HTTPS 反向代理配置
-- `gateway/certs/`: TLS 证书目录
-
-## 2. 前置要求
-
-- 已安装 Docker Desktop
-- Docker Desktop 资源已提高（你已完成）
-- 本机可修改 `/etc/hosts`
-- OpenSSL 可用（用于本地证书生成）
-
-## 3. 初始化 secrets（必做）
-
-在项目根目录执行：
-
-```bash
-mkdir -p secrets
-printf '替换为你的强密码\n' > secrets/sonar_db_password.txt
-chmod 600 secrets/sonar_db_password.txt
+```
+                    ┌─────────────────────────────────────────────┐
+                    │           Nginx Gateway (HTTPS)             │
+                    │         80 → 301 redirect → 443             │
+                    └──────┬──────────┬──────────┬────────────────┘
+                           │          │          │
+                    ┌──────▼──┐ ┌─────▼───┐ ┌───▼──────────┐
+                    │ GitLab  │ │ Jenkins │ │  SonarQube   │
+                    │  CE     │ │  LTS    │ │  Community   │
+                    └─────────┘ └─────────┘ └───┬──────────┘
+                                            ┌───▼──────────┐
+                                            │ PostgreSQL   │
+                                            │ (backend_net)│
+                                            └──────────────┘
 ```
 
-说明：
+**Network Isolation:**
+- `frontend_net` — Gateway ↔ application services (GitLab, Jenkins, SonarQube)
+- `backend_net` — SonarQube ↔ PostgreSQL only (database not exposed to gateway)
 
-- `secrets/sonar_db_password.txt` 会以 Docker secret 方式挂载到容器内。
-- 请不要把真实密码提交到 Git（项目已通过 `.gitignore` 忽略该文件）。
+## Quick Start
 
-## 4. 生成本地 TLS 证书
+### 前置条件
 
-在项目根目录执行：
+- **Docker Desktop** 已安装并 **正在运行**（菜单栏可见 Docker 图标）
+- macOS / Linux 系统
+- 可用内存 ≥ 8GB（推荐 16GB）
 
-```bash
-mkdir -p gateway/certs
-openssl req -x509 -nodes -newkey rsa:4096 -days 365 \
-  -keyout gateway/certs/devops.local.key \
-  -out gateway/certs/devops.local.crt \
-  -subj "/CN=devops.local" \
-  -addext "subjectAltName=DNS:gitlab.devops.local,DNS:jenkins.devops.local,DNS:sonar.devops.local"
-```
-
-说明：
-
-- 这是自签名证书，浏览器会提示不受信任，手动继续访问即可。
-- 如果你希望浏览器不报错，可改用 `mkcert` 生成受本机信任证书。
-
-## 5. 配置本地域名
-
-编辑 `/etc/hosts`，添加：
-
-```text
-127.0.0.1 gitlab.devops.local
-127.0.0.1 jenkins.devops.local
-127.0.0.1 sonar.devops.local
-```
-
-## 6. 启动方式
-
-在项目根目录执行：
+### 一键启动
 
 ```bash
-docker compose pull
-docker compose up -d
+# 0. 确保 Docker Desktop 正在运行
+docker info >/dev/null 2>&1 || open -a "Docker Desktop"
+
+# 1. 初始化（自动生成密码、证书、.env 文件）
+make init
+
+# 2. 配置本地域名（需要 sudo 权限）
+sudo sh -c 'echo "127.0.0.1 gitlab.devops.local jenkins.devops.local sonar.devops.local" >> /etc/hosts'
+
+# 3. 启动所有服务
+make up
+
+# 4. 等待服务就绪（GitLab 首次启动约 3-5 分钟）
+make ps
+
+# 5. 获取初始密码
+# GitLab:
+docker exec gitlab grep 'Password:' /etc/gitlab/initial_root_password
+# Jenkins:
+docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword
+# SonarQube: 默认 admin / admin（首次登录后修改）
 ```
 
-查看启动状态：
+### 访问地址
+
+| 服务 | 地址 | 默认账号 |
+|------|------|----------|
+| GitLab | `https://gitlab.devops.local` | root / 见上方密码 |
+| Jenkins | `https://jenkins.devops.local` | admin / 见上方密码 |
+| SonarQube | `https://sonar.devops.local` | admin / admin |
+
+> ⚠️ 浏览器会提示证书不受信任（自签名证书），点击「高级」→「继续访问」即可。
+
+### 从旧版本升级
+
+如果之前运行过旧版配置，可能会遇到容器名称冲突，执行：
 
 ```bash
-docker compose ps
+docker compose down --remove-orphans
+make up
 ```
 
-查看日志：
+如果 SonarQube 报 Elasticsearch 错误（`Lucene912 codec not found`），清理旧数据：
 
 ```bash
-docker compose logs -f gateway
-docker compose logs -f gitlab
-docker compose logs -f sonarqube-db
-docker compose logs -f sonarqube
-docker compose logs -f jenkins
-```
-
-## 7. 数据库可用性保证
-
-本版本已在 Compose 中做了两层保障：
-
-1. `sonarqube-db` 增加了 `healthcheck`（`pg_isready`）。
-2. `sonarqube` 使用 `depends_on.condition: service_healthy`，仅在数据库健康后启动。
-
-你可以执行以下命令验证数据库健康状态：
-
-```bash
-docker inspect --format='{{json .State.Health}}' sonarqube-db
-```
-
-## 8. 访问地址
-
-统一通过 HTTPS 访问：
-
-- GitLab: `https://gitlab.devops.local`
-- Jenkins: `https://jenkins.devops.local`
-- SonarQube: `https://sonar.devops.local`
-
-其他端口：
-
-- GitLab SSH: `localhost:2222`
-- Jenkins Agent: `localhost:50000`
-
-## 9. 常用运维命令
-
-重启单个服务：
-
-```bash
+rm -rf sonarqube/data/es8/*
 docker compose restart sonarqube
 ```
 
-停止全部服务：
+## Services
+
+| Service | Image | Access | Purpose |
+|---------|-------|--------|---------|
+| Gateway | `nginx:1.27.5-alpine` | `https://*.devops.local` | HTTPS reverse proxy |
+| GitLab | `gitlab-ce:17.11.2` | `https://gitlab.devops.local` | Source code management |
+| Jenkins | `jenkins:2.504.3-lts` | `https://jenkins.devops.local` | CI/CD pipeline |
+| SonarQube | `sonarqube:10.6.0` | `https://sonar.devops.local` | Code quality analysis |
+| PostgreSQL | `postgres:15.8-alpine` | Internal only | SonarQube database |
+
+Additional ports:
+- GitLab SSH: `localhost:2222`
+- Jenkins Agent: `localhost:50000`
+
+## Makefile Targets
 
 ```bash
-docker compose down
+make help              # Show all available targets
+make init              # First-time setup (secrets + certs + .env)
+make up                # Start all services
+make down              # Stop all services
+make ps                # Show service status
+make logs SERVICE=git  # Tail logs (omit SERVICE for all)
+make restart SERVICE=gitlab
+make validate          # Validate compose + nginx configs
+make backup            # Backup all data to backups/
+make scan              # Scan images for CVEs (requires trivy)
+make monitoring-up     # Start Prometheus + Grafana
+make monitoring-down   # Stop monitoring stack
+make clean             # Remove all data (DESTRUCTIVE)
 ```
 
-仅重建网关（证书更新后常用）：
+## Directory Structure
+
+```
+.
+├── .env.example                  # Environment variable template
+├── .env                          # Active env config (gitignored)
+├── docker-compose.yml            # Main service definitions
+├── docker-compose.monitoring.yml # Monitoring overlay (optional)
+├── Makefile                      # Automation commands
+├── gateway/
+│   ├── nginx.conf                # HTTPS reverse proxy config
+│   ├── certs/                    # TLS certificates (gitignored)
+│   └── snippets/
+│       ├── security-headers.conf # Shared security headers
+│       └── proxy-params.conf     # Shared proxy parameters
+├── monitoring/
+│   └── prometheus.yml            # Prometheus scrape config
+├── scripts/
+│   ├── backup.sh                 # Data backup script
+│   ├── scan-images.sh            # Vulnerability scanner
+│   └── validate.sh               # Configuration validator
+├── secrets/                      # Docker secrets (gitignored)
+├── gitlab/                       # GitLab runtime data
+├── jenkins_home/                 # Jenkins runtime data
+├── postgresql/                   # PostgreSQL runtime data
+├── sonarqube/                    # SonarQube runtime data
+└── backups/                      # Backup archives
+```
+
+## Configuration
+
+### Environment Variables
+
+Copy `.env.example` to `.env` and customize. Key variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GITLAB_IMAGE` | `gitlab/gitlab-ce:17.11.2-ce.0` | GitLab image tag |
+| `JENKINS_IMAGE` | `jenkins/jenkins:2.504.3-lts-jdk21` | Jenkins image tag |
+| `SONARQUBE_IMAGE` | `sonarqube:10.6.0-community` | SonarQube image tag |
+| `POSTGRES_IMAGE` | `postgres:15.8-alpine3.20` | PostgreSQL image tag |
+| `GITLAB_MEMORY` | `4g` | GitLab memory limit |
+| `JENKINS_MEMORY` | `2g` | Jenkins memory limit |
+| `SONARQUBE_MEMORY` | `2g` | SonarQube memory limit |
+
+### Secrets
+
+Database passwords use [Docker secrets](https://docs.docker.com/compose/use-secrets/):
 
 ```bash
-docker compose up -d --force-recreate gateway
+# Auto-generated during `make init` (random 24-byte password)
+# Or set manually:
+echo "your-strong-password" > secrets/sonar_db_password.txt
+chmod 600 secrets/sonar_db_password.txt
 ```
 
-## 10. 故障排查
+### TLS Certificates
 
-- 打开网页提示 502：通常是后端服务仍在初始化，先看该服务日志。
-- SonarQube 启动慢：先确认 `sonarqube-db` 健康检查是否为 `healthy`。
-- GitLab 首次启动较慢：属于正常现象，可等待数分钟。
+Self-signed certificates are auto-generated during `make init`. For trusted certs:
 
-## 11. 生产向强化清单
+```bash
+# Using mkcert (recommended for local development)
+brew install mkcert
+mkcert -install
+mkcert -key-file gateway/certs/devops.local.key \
+       -cert-file gateway/certs/devops.local.crt \
+       "*.devops.local"
+```
 
-- 镜像均为固定标签：
-  - `gitlab/gitlab-ce:17.11.2-ce.0`
-  - `postgres:15.8-alpine3.20`
-  - `sonarqube:10.6.0-community`
-  - `jenkins/jenkins:2.504.3-lts-jdk21`
-  - `nginx:1.27.5-alpine`
-- PostgreSQL 使用 `POSTGRES_PASSWORD_FILE` 读取 secret。
-- SonarQube 通过 secret 文件注入 JDBC 密码。
-- Nginx 网关启用只读根文件系统、临时目录 tmpfs、`cap_drop: ALL` + `NET_BIND_SERVICE`。
-- Jenkins 已移除 `privileged: true`，仅保留 docker.sock 挂载。
+## Monitoring (Optional)
+
+Start the monitoring stack:
+
+```bash
+make monitoring-up
+```
+
+| Service | URL | Credentials |
+|---------|-----|-------------|
+| Prometheus | `http://localhost:9090` | — |
+| Grafana | `http://localhost:3000` | `admin` / `changeme` |
+
+## Backup & Restore
+
+```bash
+# Backup all services
+make backup
+
+# Backup a specific service
+make backup SERVICE=gitlab
+
+# Restore PostgreSQL
+gunzip -c backups/<timestamp>/sonarqube_db.sql.gz | \
+  docker exec -i sonarqube-db psql -U sonar sonar
+
+# Restore Jenkins
+tar xzf backups/<timestamp>/jenkins_home.tar.gz
+```
+
+Retention: keeps last 7 backups (configurable via `RETENTION_COUNT` env var).
+
+## Validation
+
+```bash
+make validate
+```
+
+Checks:
+1. Tool prerequisites (docker, openssl)
+2. Configuration file existence
+3. Docker Compose syntax
+4. Nginx syntax
+5. Secrets & certificates
+6. `/etc/hosts` entries
+7. File permissions & security
+
+## Security Hardening
+
+### Applied
+
+- ✅ Fixed image tags (no `latest` drift)
+- ✅ Docker secrets for database passwords (not in Compose file)
+- ✅ Nginx: `cap_drop: ALL` + read-only filesystem + `no-new-privileges`
+- ✅ Network isolation (database on separate network)
+- ✅ TLS 1.2+ only with modern cipher suites
+- ✅ Security response headers (HSTS, X-Frame-Options, CSP)
+- ✅ Rate limiting (10 req/s per IP with burst)
+- ✅ Container resource limits (memory + CPU)
+- ✅ Log rotation (json-file driver with size limits)
+- ✅ Health checks for all services
+- ✅ Gateway: no shell, minimal capabilities
+
+### Known Risks
+
+- ⚠️ **Jenkins runs as root** with Docker socket mounted — required for Docker-in-Docker builds.
+  For production, consider:
+  1. Docker-in-Docker (dind) sidecar with TLS
+  2. Remote Docker daemon with certificate auth
+  3. Kaniko / Buildah for rootless builds
+- ⚠️ **Self-signed certificates** — browser will show warnings. Use `mkcert` for trusted local certs.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| `connect: no such file or directory` | Docker Desktop 未运行 | 先启动 Docker Desktop: `open -a "Docker Desktop"` |
+| Container name conflict | 旧容器未清理 | `docker compose down --remove-orphans` |
+| Gateway 不断重启 | 后端服务 DNS 不可达 | 等待所有服务启动: `make ps`，确认 sonarqube/jenkins/gitlab 正常 |
+| 502 Bad Gateway | Backend 仍在初始化 | 等待 2-3 min，检查 `make logs SERVICE=<name>` |
+| GitLab 首次启动慢 | 正常现象 | 等待最多 5 分钟 |
+| SonarQube `Lucene912 codec not found` | 旧版 ES 数据不兼容 | `rm -rf sonarqube/data/es8/* && docker compose restart sonarqube` |
+| GitLab `platform does not match` | amd64 镜像在 ARM 上运行 | 正常，通过 Rosetta 模拟，会稍慢 |
+| SonarQube 无法启动 | DB 尚未 healthy | `docker inspect --format='{{json .State.Health}}' sonarqube-db` |
+| 浏览器证书警告 | 自签名证书 | 使用 `mkcert` 或点击「继续访问」 |
+| Jenkins docker.sock 权限问题 | socket group 不匹配 | 确保 `/var/run/docker.sock` 对 Jenkins 用户可访问 |
+
